@@ -21,7 +21,7 @@
 ```bash
 npm start          # 默认 http://127.0.0.1:8879
 PORT=9000 npm start # 换端口
-npm test           # 12 条单元测试（引擎 + 行情工具）
+npm test           # 18 条单元测试（引擎 + 行情工具 + 拖拽交互）
 ```
 
 无需 `npm install`：本项目没有运行时依赖。
@@ -58,9 +58,10 @@ public/
   js/chart.js      Canvas K 线引擎：渲染、缩放平移、拖拽命中
   js/app.js        应用装配：数据加载、形态库、检查器、概率面板
 test/
-  engine.test.js   形态目录/检测/概率引擎
-  market.test.js   行情工具函数
-  run-all.js       测试清单（新增 *.test.js 必须登记）
+  engine.test.js     形态目录/检测/概率引擎
+  market.test.js     行情工具函数
+  chart-drag.test.js 拖拽交互（方向、实体/影线手柄）
+  run-all.js         测试清单（新增 *.test.js 必须登记）
 ```
 
 ---
