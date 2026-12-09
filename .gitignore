@@ -1,5 +1,6 @@
 node_modules/
 candle-lab.zip
 *.log
+*.log.err
 .DS_Store
 Thumbs.db
