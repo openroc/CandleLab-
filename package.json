@@ -1,0 +1,17 @@
+{
+  "name": "candle-lab",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Interactive candlestick chart lab: draggable patterns, editable prediction candles, live UP/DOWN/FLAT probabilities.",
+  "type": "commonjs",
+  "main": "server/server.js",
+  "scripts": {
+    "start": "node server/server.js",
+    "dev": "node server/server.js",
+    "test": "node test/run-all.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "MIT"
+}
