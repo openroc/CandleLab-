@@ -814,6 +814,22 @@
       this.view.offset = Math.max(-this.view.bars * 0.25, Math.min(maxOffset, this.view.offset));
     }
 
+    /**
+     * Apply a drag to a prediction.
+     *
+     * Everything here works in *price* space, not pixels: canvas y grows
+     * downward while price grows upward, so a cursor moving down (p.y grows)
+     * must lower the price. The rendered geometry of one template bar is
+     *
+     *   barAnchor = pred.price + spread * unit * bodyScale
+     *   half      = bodyHalf * bodyScale * unit
+     *   bodyTop   = barAnchor + half      (higher price)
+     *   bodyBottom= barAnchor - half      (lower price)
+     *
+     * so a handle drag is solved by picking the wanted edge price, deriving
+     * half/mid from it, then inverting the formula for pred.price. That keeps
+     * the grabbed edge glued to the cursor instead of drifting.
+     */
     _applyDrag(e) {
       const drag = this._drag;
       const pred = this.predictions.find((p) => p.id === drag.predId);
@@ -821,35 +837,57 @@
       const p = this._localPoint(e);
       const m = this._metrics();
       const step = m.plotW / this.view.bars;
-      const priceDelta = (this.yToPrice(drag.startY) - this.yToPrice(p.y));
-      const unit = this.unit;
+      const target = this.yToPrice(p.y);
 
       if (drag.mode === 'move') {
         const dIndex = Math.round((p.x - drag.startX) / step);
         pred.index = Math.max(0, Math.min(this.candles.length - 1, drag.startIndex + dIndex));
-        pred.price = drag.startPrice + priceDelta;
-      } else if (drag.mode === 'bodyTop' || drag.mode === 'bodyBottom') {
-        const target = this.yToPrice(p.y);
-        const b = drag.startBarBottom - drag.startBarTop;   // signed body height
-        const half = Math.abs(b) / 2;
-        const mid = (drag.startBarTop + drag.startBarBottom) / 2;
-        let newHalf = drag.mode === 'bodyTop' ? (target - mid) : (mid - target);
-        newHalf = Math.max(unit * 0.01, newHalf);
-        const scale = newHalf / (half || 1);
-        pred.bodyScale = Math.max(0.05, Math.min(3, drag.startBodyScale * scale));
-        // keep the bar's mid anchored: shift the whole prediction
-        const newMid = drag.mode === 'bodyTop' ? mid + (newHalf - half) : mid - (newHalf - half);
-        pred.price = drag.startPrice + (newMid - mid);
-      } else if (drag.mode === 'wickTop' || drag.mode === 'wickBottom') {
-        const target = this.yToPrice(p.y);
-        const base = drag.mode === 'wickTop' ? drag.startBarTop : drag.startBarBottom;
-        const len = Math.max(0, drag.mode === 'wickTop' ? (base - target) : (target - base));
-        const origLen = drag.mode === 'wickTop'
-          ? (drag.startBarTop - drag.startBarWickTop)
-          : (drag.startBarWickBottom - drag.startBarBottom);
-        const scale = origLen > 0 ? len / origLen : 0;
-        pred.wickScale = Math.max(0, Math.min(3, drag.startWickScale * (scale === 0 ? 0 : scale)));
+        // Down on screen = lower price: the sign must follow the cursor.
+        pred.price = drag.startPrice + (target - this.yToPrice(drag.startY));
+        this._afterDrag(pred);
+        return;
       }
+
+      const tplBar = drag.startTemplate[drag.startBar];
+      if (!tplBar) return;
+      const unit = this.unit * (pred.sizeScale == null ? 1 : pred.sizeScale);
+      const bodyMidN = (tplBar.bodyTop + tplBar.bodyBottom) / 2;
+      const bodyHalfN = Math.abs(tplBar.bodyBottom - tplBar.bodyTop) / 2;
+      const upperN = Math.max(0, tplBar.bodyTop - tplBar.wickTop);
+      const lowerN = Math.max(0, tplBar.wickBottom - tplBar.bodyBottom);
+      const spread = (bodyMidN - 0.5)
+        + (drag.startBar - (drag.startTemplate.length - 1) / 2) * 0.55;
+
+      if (drag.mode === 'bodyTop' || drag.mode === 'bodyBottom') {
+        const minHalf = unit * 0.005;
+        let bodyTop;
+        let bodyBottom;
+        if (drag.mode === 'bodyTop') {
+          bodyBottom = drag.startBarBottom;          // opposite edge stays put
+          bodyTop = Math.max(target, bodyBottom + minHalf * 2);
+        } else {
+          bodyTop = drag.startBarTop;
+          bodyBottom = Math.min(target, bodyTop - minHalf * 2);
+        }
+        const half = Math.max(minHalf, (bodyTop - bodyBottom) / 2);
+        const mid = (bodyTop + bodyBottom) / 2;
+        const raw = bodyHalfN > 0 ? half / (bodyHalfN * unit) : drag.startBodyScale;
+        const newScale = Math.max(0.05, Math.min(2.5, raw));
+        pred.bodyScale = newScale;
+        // Invert barAnchor so the dragged bar lands exactly on the cursor.
+        pred.price = mid - spread * unit * newScale;
+      } else if (drag.mode === 'wickTop' || drag.mode === 'wickBottom') {
+        const base = drag.mode === 'wickTop' ? drag.startBarTop : drag.startBarBottom;
+        const want = drag.mode === 'wickTop' ? (target - base) : (base - target);
+        const origLen = (drag.mode === 'wickTop' ? upperN : lowerN) * drag.startWickScale * unit;
+        const len = Math.max(0, want);
+        const scale = origLen > 0 ? len / origLen : 0;
+        pred.wickScale = Math.max(0, Math.min(2.5, drag.startWickScale * scale));
+      }
+      this._afterDrag(pred);
+    }
+
+    _afterDrag(pred) {
       this.invalidate();
       if (this.opts.onPredictionChange) this.opts.onPredictionChange(pred.id, true);
     }

@@ -9,6 +9,7 @@ const path = require('node:path');
 const MANIFEST = [
   'engine.test.js',
   'market.test.js',
+  'chart-drag.test.js',
 ];
 
 const args = ['--test'];
