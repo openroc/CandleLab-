@@ -9,6 +9,20 @@
   const $ = (id) => document.getElementById(id);
   const Engine = window.Engine;
 
+  /**
+   * Build an element and set its text.
+   *
+   * Every value that reaches the DOM comes from an external source (the
+   * exchange symbol list, the ticker, the candle series), so it is written as
+   * text content only — never as markup.
+   */
+  function el(tag, cls, text) {
+    const node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text != null) node.textContent = String(text);
+    return node;
+  }
+
   const INTERVALS = ['1m', '3m', '5m', '15m', '30m', '1h', '2h', '4h', '6h', '12h', '1d', '3d', '1w'];
 
   const state = {
@@ -57,7 +71,9 @@
         chart.fit();
         chart.scrollToEnd();
       }
-      setStatus(`${state.candles.length} 根 K 线 · ${state.symbol} · ${state.interval}`);
+      const note = statusNote;
+      statusNote = '';
+      setStatus(`${state.candles.length} 根 K 线 · ${state.symbol} · ${state.interval}${note ? ' · ' + note : ''}`);
       updateLegend();
       scheduleProbabilities();
     } catch (err) {
@@ -82,6 +98,9 @@
 
   function setStatus(text) { $('statusText').textContent = text; }
 
+  /** Extra note appended to the next status line (e.g. "预测已清空"). */
+  let statusNote = '';
+
   /** Detection must never break the chart; degrade to an empty list. */
   function safeDetect(candles) {
     try {
@@ -103,12 +122,13 @@
     const last = state.candles[state.candles.length - 1];
     if (!last) return;
     const prev = state.candles[state.candles.length - 2] || last;
-    const dir = last.c >= last.o ? 'up' : 'down';
-    $('chartLegend').innerHTML =
-      `<span class="${dir}">${last.c >= last.o ? '▲' : '▼'} ${last.c >= last.o ? '涨' : '跌'}</span>` +
-      `<span>O ${formatPrice(last.o)} · H ${formatPrice(last.h)} · L ${formatPrice(last.l)} · C ${formatPrice(last.c)}</span>` +
-      `<span>量 ${last.v.toFixed(2)}</span>` +
-      `<span>前收 ${formatPrice(prev.c)}</span>`;
+    const up = last.c >= last.o;
+    const legend = $('chartLegend');
+    legend.textContent = '';
+    legend.appendChild(el('span', up ? 'up' : 'down', `${up ? '▲' : '▼'} ${up ? '涨' : '跌'}`));
+    legend.appendChild(el('span', '', `O ${formatPrice(last.o)} · H ${formatPrice(last.h)} · L ${formatPrice(last.l)} · C ${formatPrice(last.c)}`));
+    legend.appendChild(el('span', '', `量 ${last.v.toFixed(2)}`));
+    legend.appendChild(el('span', '', `前收 ${formatPrice(prev.c)}`));
   }
 
   /* ------------------------------------------------------------------ */
@@ -126,18 +146,20 @@
         || p.desc.includes(q);
     });
     $('patternCount').textContent = `${items.length} / ${Engine.PATTERNS.length}`;
-    ul.innerHTML = '';
+    ul.textContent = '';
     for (const p of items) {
-      const li = document.createElement('li');
-      li.className = 'pattern-item';
+      const li = el('li', 'pattern-item');
       li.dataset.pattern = p.id;
       const biasCls = p.bias > 0 ? 'bull' : p.bias < 0 ? 'bear' : '';
       const biasTxt = p.bias > 0 ? '偏多' : p.bias < 0 ? '偏空' : '中性';
-      li.innerHTML =
-        `<div class="p-name"><span class="p-zh">${p.zh}</span>` +
-        `<span class="p-bias ${biasCls}">${biasTxt}</span></div>` +
-        `<div class="p-name"><span class="p-en">${p.name}</span></div>` +
-        `<div class="p-desc">${p.desc}</div>`;
+      const nameZh = el('div', 'p-name');
+      nameZh.appendChild(el('span', 'p-zh', p.zh));
+      nameZh.appendChild(el('span', `p-bias ${biasCls}`, biasTxt));
+      const nameEn = el('div', 'p-name');
+      nameEn.appendChild(el('span', 'p-en', p.name));
+      li.appendChild(nameZh);
+      li.appendChild(nameEn);
+      li.appendChild(el('div', 'p-desc', p.desc));
       li.addEventListener('pointerdown', (e) => startPatternDrag(e, p, li));
       li.addEventListener('keydown', (e) => {
         if (e.key !== 'Enter' && e.key !== ' ') return;
@@ -217,7 +239,12 @@
   function addPrediction(patternId, pos) {
     const tpl = Engine.PATTERN_BY_ID.get(patternId);
     if (!tpl) return null;
-    const index = Math.max(0, Math.min(state.candles.length - 1, Math.round(pos.index)));
+    // Multi-bar patterns must fit inside the loaded series, otherwise their
+    // later bars are drawn past the right edge of the canvas (invisible and
+    // impossible to grab).
+    const span = Math.max(1, tpl.bars.length);
+    const maxIndex = Math.max(0, state.candles.length - span);
+    const index = Math.max(0, Math.min(maxIndex, Math.round(pos.index)));
     const price = pos.price != null ? pos.price : (state.candles[index] ? state.candles[index].c : 100);
     const pred = {
       id: 'p' + (++state.seq),
@@ -254,15 +281,40 @@
 
   /** Normalized (0..1) bars with the user's scale settings applied. */
   function effectiveBars(pred) {
-    return (pred.templateBars || []).map((b) => {
-      const mid = (b.bodyTop + b.bodyBottom) / 2;
-      const half = Math.abs(b.bodyBottom - b.bodyTop) / 2 * pred.bodyScale;
-      const bodyTop = mid + half;
-      const bodyBottom = mid - half;
-      const upper = Math.max(0, b.bodyTop - b.wickTop) * pred.wickScale;
-      const lower = Math.max(0, b.wickBottom - b.bodyBottom) * pred.wickScale;
-      return { bodyTop, bodyBottom, wickTop: bodyTop - upper, wickBottom: bodyBottom + lower };
-    });
+    return Engine.effectiveBars(pred);
+  }
+
+  /**
+   * The price a prediction is actually drawn at: the body midpoint of its
+   * first bar. The probability panel and the server cross-check MUST use
+   * this value — using the raw anchor instead makes the two disagree.
+   */
+  function predictionPrice(pred) {
+    const geo = chart.predictionGeometry(pred);
+    if (!geo || !geo.bars.length) return pred.price;
+    const b = geo.bars[0];
+    return (b.bodyTop + b.bodyBottom) / 2;
+  }
+
+  /** One payload builder for the panel and for the server check. */
+  function predictionPayload() {
+    return Engine.buildPayload(state.predictions, predictionPrice);
+  }
+
+  /** Number of bars a pattern occupies on the chart. */
+  function patternSpan(pred) {
+    const tpl = Engine.PATTERN_BY_ID.get(pred.patternId);
+    return Math.max(1, tpl ? tpl.bars.length : 1);
+  }
+
+  /** Clear every prediction (used by the button and by symbol/interval switches). */
+  function clearPredictions() {
+    state.predictions = [];
+    state.selectedId = null;
+    chart.setPredictions(state.predictions);
+    chart.select(null);
+    syncInspector();
+    scheduleProbabilities();
   }
 
   /* ------------------------------------------------------------------ */
@@ -296,7 +348,8 @@
     $('wickScaleVal').textContent = Number(pred.wickScale).toFixed(2) + '×';
     $('sizeScaleVal').textContent = Number(pred.sizeScale).toFixed(2) + '×';
 
-    const max = Math.max(1, state.candles.length - 1);
+    // The whole pattern has to stay inside the loaded series.
+    const max = Math.max(0, state.candles.length - patternSpan(pred));
     $('timeIndex').max = String(max);
     $('timeIndex').value = String(Math.min(max, pred.index));
     $('timeIndexVal').textContent = c ? new Date(c.t).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }) : '--';
@@ -320,19 +373,7 @@
   }
 
   function renderProbabilities() {
-    const geoPrice = (pred) => {
-      const geo = chart.predictionGeometry(pred);
-      if (!geo || !geo.bars.length) return pred.price;
-      const b = geo.bars[0];
-      return (b.bodyTop + b.bodyBottom) / 2;
-    };
-    const payload = state.predictions.map((pred) => ({
-      id: pred.id,
-      patternId: pred.patternId,
-      direction: pred.direction,
-      price: geoPrice(pred),
-      bars: effectiveBars(pred),
-    }));
+    const payload = predictionPayload();
 
     const result = Engine.computeProbabilities(state.candles, payload);
     $('probUpFill').style.width = result.up + '%';
@@ -359,19 +400,23 @@
     }
 
     const list = $('explainList');
-    list.innerHTML = '';
+    list.textContent = '';
     if (result.state) {
       const s = result.state;
-      const li = document.createElement('li');
-      li.innerHTML = `市场状态：趋势斜率 <b>${s.slope.toFixed(3)}</b> · RSI ${s.rsi14.toFixed(0)} · 区间位置 ${(s.position * 100).toFixed(0)}% · 量比 ${s.volRatio.toFixed(2)}`;
+      const li = el('li');
+      li.appendChild(document.createTextNode('市场状态：趋势斜率 '));
+      li.appendChild(el('b', '', s.slope.toFixed(3)));
+      li.appendChild(document.createTextNode(
+        ` · RSI ${s.rsi14.toFixed(0)} · 区间位置 ${(s.position * 100).toFixed(0)}% · 量比 ${s.volRatio.toFixed(2)}`,
+      ));
       list.appendChild(li);
     }
     for (const c of result.contributions) {
-      const li = document.createElement('li');
+      const li = el('li');
       const sign = c.contribution >= 0 ? '+' : '';
-      li.innerHTML =
-        `<span class="c-title">${c.label}</span> <span class="${c.contribution >= 0 ? 'c-pos' : 'c-neg'}">${sign}${c.contribution.toFixed(2)}</span>` +
-        (c.notes.length ? `<div>${c.notes.join('；')}</div>` : '');
+      li.appendChild(el('span', 'c-title', c.label));
+      li.appendChild(el('span', c.contribution >= 0 ? 'c-pos' : 'c-neg', `${sign}${c.contribution.toFixed(2)}`));
+      if (c.notes.length) li.appendChild(el('div', '', c.notes.join('；')));
       list.appendChild(li);
     }
     if (!result.contributions.length) {
@@ -388,14 +433,15 @@
   function renderDetections() {
     const ul = $('detectList');
     $('detectCount').textContent = state.detections.length;
-    ul.innerHTML = '';
+    ul.textContent = '';
     const recent = state.detections.slice(-60).reverse();
     for (const d of recent) {
       const tpl = Engine.PATTERN_BY_ID.get(d.id);
-      const li = document.createElement('li');
+      const li = el('li');
       const dirTxt = d.dir > 0 ? '看涨' : d.dir < 0 ? '看跌' : '中性';
       const cls = d.dir > 0 ? 'c-pos' : d.dir < 0 ? 'c-neg' : '';
-      li.innerHTML = `<span>${tpl ? tpl.zh : d.id}</span><span class="d-dir ${cls}">${dirTxt}</span>`;
+      li.appendChild(el('span', '', tpl ? tpl.zh : d.id));
+      li.appendChild(el('span', `d-dir ${cls}`, dirTxt));
       li.addEventListener('click', () => {
         chart.view.offset = Math.max(0, d.index - Math.floor(chart.view.bars / 2));
         chart.invalidate();
@@ -415,14 +461,19 @@
 
   function renderIntervalTabs() {
     const wrap = $('intervalTabs');
-    wrap.innerHTML = '';
+    wrap.textContent = '';
     for (const iv of INTERVALS) {
       const b = document.createElement('button');
       b.textContent = iv;
       b.className = iv === state.interval ? 'active' : '';
       b.addEventListener('click', () => {
+        if (iv === state.interval) return;
         state.interval = iv;
         renderIntervalTabs();
+        // Predictions are priced in the old series' currency; keeping them
+        // would evaluate stale prices against the new candles.
+        clearPredictions();
+        statusNote = '预测已清空';
         loadCandles(false);
       });
       wrap.appendChild(b);
@@ -444,15 +495,19 @@
     const dd = $('symbolDropdown');
     if (!symbolCache.length) { dd.hidden = true; return; }
     dd.hidden = false;
-    dd.innerHTML = '';
+    dd.textContent = '';
     for (const s of symbolCache) {
-      const row = document.createElement('div');
-      row.innerHTML = `<span class="sym">${s.symbol}</span><span class="meta">${s.base}/${s.quote}</span>`;
+      const row = el('div');
+      row.appendChild(el('span', 'sym', s.symbol));
+      row.appendChild(el('span', 'meta', `${s.base}/${s.quote}`));
       row.addEventListener('mousedown', (e) => {
         e.preventDefault();
+        if (s.symbol === state.symbol) { dd.hidden = true; return; }
         state.symbol = s.symbol;
         $('symbolInput').value = s.symbol;
         dd.hidden = true;
+        clearPredictions();
+        statusNote = '预测已清空';
         loadCandles(false);
       });
       dd.appendChild(row);
@@ -472,8 +527,13 @@
       if (e.key === 'Enter') {
         const v = $('symbolInput').value.trim().toUpperCase();
         if (v) {
+          const changed = v !== state.symbol;
           state.symbol = v;
           $('symbolDropdown').hidden = true;
+          if (changed) {
+            clearPredictions();
+            statusNote = '预测已清空';
+          }
           loadCandles(false);
         }
       }
@@ -486,12 +546,7 @@
     $('fitBtn').addEventListener('click', () => chart.fit());
     $('endBtn').addEventListener('click', () => chart.scrollToEnd());
     $('clearBtn').addEventListener('click', () => {
-      state.predictions = [];
-      state.selectedId = null;
-      chart.setPredictions(state.predictions);
-      chart.select(null);
-      syncInspector();
-      scheduleProbabilities();
+      clearPredictions();
     });
 
     document.querySelectorAll('[data-layer]').forEach((btn) => {
@@ -553,13 +608,7 @@
       btn.disabled = true;
       btn.textContent = '复核中…';
       try {
-        const payload = state.predictions.map((pred) => ({
-          id: pred.id,
-          patternId: pred.patternId,
-          direction: pred.direction,
-          price: pred.price,
-          bars: effectiveBars(pred),
-        }));
+        const payload = predictionPayload();
         const res = await fetch('/api/predict', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
@@ -584,16 +633,20 @@
 
     // keyboard shortcuts
     document.addEventListener('keydown', (e) => {
+      // Never hijack keys while a form control has focus: arrow keys belong
+      // to the focused slider/select, not to the selected prediction.
+      const t = e.target;
+      if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return;
       const pred = selectedPrediction();
       if (!pred) return;
       if (e.key === 'Delete' || e.key === 'Backspace') {
-        if (document.activeElement && document.activeElement.tagName === 'INPUT') return;
         removePrediction(pred.id);
       } else if (e.key === 'ArrowLeft') {
         pred.index = Math.max(0, pred.index - 1);
         chart.setPredictions(state.predictions); syncInspector(); scheduleProbabilities();
       } else if (e.key === 'ArrowRight') {
-        pred.index = Math.min(state.candles.length - 1, pred.index + 1);
+        const maxIndex = Math.max(0, state.candles.length - patternSpan(pred));
+        pred.index = Math.min(maxIndex, pred.index + 1);
         chart.setPredictions(state.predictions); syncInspector(); scheduleProbabilities();
       } else if (e.key === 'ArrowUp') {
         pred.price *= 1.002; chart.setPredictions(state.predictions); syncInspector(); scheduleProbabilities();
@@ -606,26 +659,28 @@
     const canvas = $('chart');
     const tip = $('tooltip');
     canvas.addEventListener('mousemove', (e) => {
-      const h = chart.hover;
-      if (!h) { tip.hidden = true; return; }
-      const c = state.candles[h.index];
-      if (!c) { tip.hidden = true; return; }
-      const change = c.o ? ((c.c - c.o) / c.o) * 100 : 0;
-      const cls = c.c >= c.o ? 'up' : 'down';
-      tip.innerHTML =
-        `<div><b>${new Date(c.t).toLocaleString('zh-CN', { hour12: false })}</b></div>` +
-        `<div>开 ${formatPrice(c.o)} 高 ${formatPrice(c.h)}</div>` +
-        `<div>低 ${formatPrice(c.l)} 收 ${formatPrice(c.c)}</div>` +
-        `<div>涨跌 ${change >= 0 ? '+' : ''}${change.toFixed(2)}% · 量 ${c.v.toFixed(2)}</div>`;
       const rect = canvas.getBoundingClientRect();
       const x = e.clientX - rect.left;
       const y = e.clientY - rect.top;
+      // The index is derived from the event itself: chart.hover is refreshed
+      // by a window-level listener that runs after this one, so reading it
+      // here would show the tooltip one event behind the cursor.
+      const index = chart.xToIndex(x);
+      const c = state.candles[index];
+      if (!c) { tip.hidden = true; return; }
+      const change = c.o ? ((c.c - c.o) / c.o) * 100 : 0;
+      tip.textContent = '';
+      const head = el('div');
+      head.appendChild(el('b', '', new Date(c.t).toLocaleString('zh-CN', { hour12: false })));
+      tip.appendChild(head);
+      tip.appendChild(el('div', '', `开 ${formatPrice(c.o)} 高 ${formatPrice(c.h)}`));
+      tip.appendChild(el('div', '', `低 ${formatPrice(c.l)} 收 ${formatPrice(c.c)}`));
+      tip.appendChild(el('div', '', `涨跌 ${change >= 0 ? '+' : ''}${change.toFixed(2)}% · 量 ${c.v.toFixed(2)}`));
       tip.hidden = false;
       const tw = tip.offsetWidth;
       const th = tip.offsetHeight;
       tip.style.left = Math.min(rect.width - tw - 8, x + 16) + 'px';
       tip.style.top = Math.max(4, y - th - 12) + 'px';
-      void cls;
     });
     canvas.addEventListener('mouseleave', () => { tip.hidden = true; });
   }

@@ -49,7 +49,7 @@ function makeCanvas() {
     height: H,
     getContext: () => ctx,
     style: {},
-    getBoundingClientRect: () => ({ left: 0, top: 0, width: W, height: H }),
+    getBoundingClientRect: () => ({ left: 0, top: 0, right: W, bottom: H, width: W, height: H }),
     addEventListener: (type, fn) => {
       (listeners[type] || (listeners[type] = [])).push(fn);
     },
@@ -206,4 +206,59 @@ test('dragging the bottom wick down lengthens it instead of collapsing it', () =
   const len1 = b1.bodyBottom - b1.wickBottom;
   assert.ok(len1 > len0, `the lower wick must grow, got ${len1} vs ${len0}`);
   assert.ok(pred.wickScale > 1, `wickScale must grow, got ${pred.wickScale}`);
+});
+
+test('the price scale stays put while dragging and the edge tracks the cursor exactly', () => {
+  const { chart, canvas, pred } = setup('hammer');
+  const x = chart.indexToX(pred.index);
+  const geo0 = chart.predictionGeometry(pred);
+  const y = chart.priceToY(geo0.bars[0].bodyTop);
+
+  fire(canvas, 'mousedown', { clientX: x, clientY: y, preventDefault() {} });
+  const range = chart.priceRange();
+  const cursorY = y + 10;
+  const expected = chart.yToPrice(cursorY);      // cursor price on the frozen scale
+
+  fire(globalThis, 'mousemove', { clientX: x, clientY: cursorY });
+
+  const geo1 = chart.predictionGeometry(pred);
+  assert.ok(
+    Math.abs(geo1.bars[0].bodyTop - expected) < 1e-6,
+    `the grabbed edge must sit exactly on the cursor price (${geo1.bars[0].bodyTop} vs ${expected})`,
+  );
+  assert.deepEqual(chart.priceRange(), range, 'the price scale must not move during a drag');
+
+  fire(globalThis, 'mouseup', { clientX: x, clientY: cursorY });
+});
+
+test('adding a prediction does not rescale the price axis', () => {
+  const { chart, pred } = setup('hammer');
+  const before = chart.priceRange();
+  const far = Object.assign({}, pred, { price: pred.price * 3 });
+  chart.setPredictions([far]);
+  assert.deepEqual(chart.priceRange(), before, 'the scale is candle-derived and must ignore predictions');
+});
+
+test('a multi-bar pattern cannot be dragged past the end of the series', () => {
+  const { chart, canvas, pred } = setup('morning_star');
+  const x = chart.indexToX(pred.index);
+  const y = bodyCenterY(chart, pred, 0);
+
+  drag(chart, canvas, x, y, 600, 0);
+
+  const span = pred.templateBars.length;
+  assert.equal(pred.index, chart.candles.length - span, 'the pattern must stop at the last candle');
+  assert.ok(pred.index + span <= chart.candles.length, 'every bar must stay inside the series');
+});
+
+test('the crosshair hover is dropped when the pointer leaves the canvas', () => {
+  const { chart } = setup('hammer');
+
+  fire(globalThis, 'mousemove', { clientX: 200, clientY: 120 });
+  assert.ok(chart.hover, 'hover must be tracked while the pointer is over the canvas');
+
+  // The canvas stub spans 0..W horizontally; anything beyond its right edge
+  // is outside, so the crosshair state must be dropped instead of lingering.
+  fire(globalThis, 'mousemove', { clientX: W + 50, clientY: 120 });
+  assert.equal(chart.hover, null, 'hover must be cleared once the pointer leaves the canvas');
 });

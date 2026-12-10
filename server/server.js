@@ -14,13 +14,19 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
-const url = require('url');
 const market = require('./market');
 const engine = require('../public/js/engine.js');
+const { resolveStaticPath } = require('./static-path');
 
 const PORT = Number(process.env.PORT) || 8879;
 const HOST = process.env.HOST || '127.0.0.1';
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
+
+/* Request guards: one request must not be able to pin the event loop. */
+const MAX_BODY_BYTES = 2 * 1024 * 1024;
+const MAX_CANDLES = 2000;
+const MAX_PREDICTIONS = 100;
+const MAX_PREDICTION_BARS = 10;
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -33,21 +39,22 @@ const MIME = {
   '.woff2': 'font/woff2',
 };
 
-function sendJson(res, code, body) {
+function sendJson(res, code, body, onSent) {
   const payload = JSON.stringify(body);
   res.writeHead(code, {
     'content-type': 'application/json; charset=utf-8',
     'cache-control': 'no-store',
     'content-length': Buffer.byteLength(payload),
   });
-  res.end(payload);
+  res.end(payload, onSent);
 }
 
 function serveStatic(req, res, pathname) {
-  const rel = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
-  const filePath = path.join(PUBLIC_DIR, rel);
-  if (!filePath.startsWith(PUBLIC_DIR)) {
-    res.writeHead(403).end('Forbidden');
+  // Containment is decided on the normalized path, not on a string prefix:
+  // a sibling directory named `public-backup` would pass a startsWith() check.
+  const filePath = resolveStaticPath(PUBLIC_DIR, pathname);
+  if (!filePath) {
+    res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' }).end('Forbidden');
     return;
   }
   fs.readFile(filePath, (err, data) => {
@@ -64,40 +71,109 @@ function serveStatic(req, res, pathname) {
   });
 }
 
-function readBody(req, limitBytes = 2 * 1024 * 1024) {
+function httpError(message, statusCode) {
+  const err = new Error(message);
+  err.statusCode = statusCode;
+  return err;
+}
+
+function readBody(req, limitBytes = MAX_BODY_BYTES) {
   return new Promise((resolve, reject) => {
     let size = 0;
+    let settled = false;
     const chunks = [];
+
+    const settle = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      fn(value);
+    };
+
     req.on('data', (chunk) => {
+      if (settled) return;
       size += chunk.length;
       if (size > limitBytes) {
-        reject(new Error('payload too large'));
-        req.destroy();
+        // Stop reading, but keep the socket alive long enough to answer 413.
+        // Destroying it here would make the error response unwritable.
+        req.pause();
+        settle(reject, httpError('payload too large', 413));
         return;
       }
       chunks.push(chunk);
     });
     req.on('end', () => {
+      if (settled) return;
       const raw = Buffer.concat(chunks).toString('utf8');
-      if (!raw) return resolve({});
+      if (!raw) return settle(resolve, {});
       try {
-        resolve(JSON.parse(raw));
-      } catch (e) {
-        reject(new Error('invalid JSON body'));
+        settle(resolve, JSON.parse(raw));
+      } catch {
+        settle(reject, httpError('invalid JSON body', 400));
       }
     });
-    req.on('error', reject);
+    req.on('error', (err) => settle(reject, err));
   });
 }
 
+/** Keep only candles the engine can actually reason about. */
+function sanitizeCandles(input) {
+  if (!Array.isArray(input)) return [];
+  const out = [];
+  for (const c of input.slice(0, MAX_CANDLES)) {
+    if (!c || typeof c !== 'object') continue;
+    const o = Number(c.o);
+    const h = Number(c.h);
+    const l = Number(c.l);
+    const close = Number(c.c);
+    if (!Number.isFinite(o) || !Number.isFinite(h) || !Number.isFinite(l) || !Number.isFinite(close)) continue;
+    if (h < Math.max(o, close) || l > Math.min(o, close) || h < l) continue;
+    const v = Number(c.v);
+    out.push({
+      t: Number.isFinite(Number(c.t)) ? Number(c.t) : 0,
+      o, h, l, c: close,
+      v: Number.isFinite(v) ? v : 0,
+    });
+  }
+  return out;
+}
+
+function sanitizePrediction(p) {
+  if (!p || typeof p !== 'object') return null;
+  const price = Number(p.price);
+  const bars = Array.isArray(p.bars)
+    ? p.bars.slice(0, MAX_PREDICTION_BARS).map((b) => ({
+      bodyTop: Number(b && b.bodyTop),
+      bodyBottom: Number(b && b.bodyBottom),
+      wickTop: Number(b && b.wickTop),
+      wickBottom: Number(b && b.wickBottom),
+    })).filter((b) => Number.isFinite(b.bodyTop) && Number.isFinite(b.bodyBottom)
+      && Number.isFinite(b.wickTop) && Number.isFinite(b.wickBottom))
+    : [];
+  return {
+    id: String(p.id || ''),
+    patternId: String(p.patternId || ''),
+    direction: p.direction === 'bear' ? 'bear' : 'bull',
+    price: Number.isFinite(price) ? price : 0,
+    bars,
+  };
+}
+
 const server = http.createServer(async (req, res) => {
-  const parsed = url.parse(req.url, true);
+  // Writing to a socket that the peer already dropped must not become an
+  // uncaught exception (see the 413 path below).
+  res.on('error', () => {});
+
+  let parsed;
+  try {
+    parsed = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  } catch {
+    return sendJson(res, 400, { error: 'bad request url' });
+  }
   const pathname = parsed.pathname;
+  const q = Object.fromEntries(parsed.searchParams.entries());
 
   try {
     if (pathname.startsWith('/api/')) {
-      const q = parsed.query;
-
       if (pathname === '/api/health') {
         return sendJson(res, 200, {
           ok: true,
@@ -133,8 +209,17 @@ const server = http.createServer(async (req, res) => {
 
       if (pathname === '/api/predict' && req.method === 'POST') {
         const body = await readBody(req);
-        const candles = Array.isArray(body.candles) ? body.candles : [];
-        const predictions = Array.isArray(body.predictions) ? body.predictions : [];
+        if (Array.isArray(body.candles) && body.candles.length > MAX_CANDLES) {
+          throw httpError('too many candles', 413);
+        }
+        if (Array.isArray(body.predictions) && body.predictions.length > MAX_PREDICTIONS) {
+          throw httpError('too many predictions', 413);
+        }
+        const candles = sanitizeCandles(body.candles);
+        const predictions = (Array.isArray(body.predictions) ? body.predictions : [])
+          .slice(0, MAX_PREDICTIONS)
+          .map(sanitizePrediction)
+          .filter(Boolean);
         const result = engine.computeProbabilities(candles, predictions);
         return sendJson(res, 200, { ok: true, result });
       }
@@ -147,8 +232,23 @@ const server = http.createServer(async (req, res) => {
     }
     return serveStatic(req, res, pathname);
   } catch (err) {
-    return sendJson(res, 500, { error: String(err && err.message ? err.message : err) });
+    const code = err && err.statusCode ? err.statusCode : 500;
+    const message = err && err.message ? err.message : String(err);
+    if (res.headersSent) {
+      res.end();
+    } else if (code === 413) {
+      // Answer first, then drop the connection (the client may still be sending).
+      sendJson(res, 413, { error: message }, () => req.destroy());
+    } else {
+      sendJson(res, code, { error: message });
+    }
   }
+});
+
+// Malformed HTTP must not surface as an unhandled error event.
+server.on('clientError', (err, socket) => {
+  if (socket && socket.writable) socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
+  if (socket) socket.destroy();
 });
 
 server.listen(PORT, HOST, () => {

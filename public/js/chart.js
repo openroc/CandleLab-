@@ -88,6 +88,7 @@
       this._dirty = true;
       this._raf = 0;
       this._drag = null;
+      this._frozenRange = null;   // price range held still while dragging
 
       this._onFrame = this._onFrame.bind(this);
       this._bindEvents();
@@ -191,6 +192,13 @@
     }
 
     priceRange() {
+      // The scale is derived from the visible candles only. It deliberately
+      // ignores the predictions: if predictions took part in the range, then
+      // dragging one would move the cursor→price mapping while the very
+      // thing being solved for is moving, and the grabbed edge would drift
+      // away from the cursor. The range is additionally frozen for the
+      // duration of a drag so a data refresh cannot shift it mid-gesture.
+      if (this._frozenRange) return this._frozenRange;
       const { start, end } = this.visibleRange();
       let lo = Infinity;
       let hi = -Infinity;
@@ -199,12 +207,6 @@
         if (!c) continue;
         if (c.l < lo) lo = c.l;
         if (c.h > hi) hi = c.h;
-      }
-      for (const p of this.predictions) {
-        const geo = this.predictionGeometry(p);
-        if (!geo) continue;
-        lo = Math.min(lo, geo.low);
-        hi = Math.max(hi, geo.high);
       }
       if (!isFinite(lo) || !isFinite(hi)) { lo = 0; hi = 1; }
       if (hi === lo) { hi = lo + Math.abs(lo || 1) * 0.01; }
@@ -321,8 +323,6 @@
 
           const bodyHeight = Math.abs(yBot - yTop);
           const insideBody = y >= Math.min(yTop, yBot) && y <= Math.max(yTop, yBot);
-          const bodyTop = Math.min(yTop, yBot);
-          const bodyBottom = Math.max(yTop, yBot);
 
           let handle = 'move';
           if (candidates.length) {
@@ -337,7 +337,6 @@
           if (!best || dist < best.dist) {
             best = { pred, bar: i, handle, dist };
           }
-          void bodyTop; void bodyBottom;
         }
       }
       return best;
@@ -715,6 +714,8 @@
         const p = this._localPoint(e);
         const hit = this.predictionHitTest(p.x, p.y);
         if (hit) {
+          // Freeze the price scale for the duration of this drag.
+          this._frozenRange = this.priceRange();
           this.select(hit.pred.id);
           const geo = this.predictionGeometry(hit.pred);
           const bar = geo.bars[hit.bar];
@@ -743,7 +744,6 @@
 
       window.addEventListener('mousemove', (e) => {
         const p = this._localPoint(e);
-        this.hover = { x: p.x, y: p.y, index: this.xToIndex(p.x), price: this.yToPrice(p.y) };
         if (this._drag && this._drag.mode !== 'pan') {
           this._applyDrag(e);
         } else if (this._drag && this._drag.mode === 'pan') {
@@ -755,7 +755,16 @@
           this.invalidate();
           if (this.opts.onViewChange) this.opts.onViewChange(this.view);
         } else {
-          const hit = this.predictionHitTest(p.x, p.y);
+          // The crosshair follows the pointer only while it is over the
+          // canvas; outside of it the hover state is dropped so the crosshair
+          // does not linger at a stale position.
+          const rect = this.canvas.getBoundingClientRect();
+          const inside = e.clientX >= rect.left && e.clientX <= rect.left + rect.width
+            && e.clientY >= rect.top && e.clientY <= rect.top + rect.height;
+          this.hover = inside
+            ? { x: p.x, y: p.y, index: this.xToIndex(p.x), price: this.yToPrice(p.y) }
+            : null;
+          const hit = inside ? this.predictionHitTest(p.x, p.y) : null;
           canvas.style.cursor = hit ? (hit.handle === 'move' ? 'move' : 'ns-resize') : 'crosshair';
         }
         this.invalidate();
@@ -766,6 +775,8 @@
           this.opts.onPredictionChange(this._drag.predId);
         }
         this._drag = null;
+        this._frozenRange = null;   // release the frozen price scale
+        this.invalidate();
         canvas.style.cursor = 'crosshair';
       });
 
@@ -837,11 +848,17 @@
       const p = this._localPoint(e);
       const m = this._metrics();
       const step = m.plotW / this.view.bars;
-      const target = this.yToPrice(p.y);
+      // The scale is candle-derived, so an unconstrained target could drag the
+      // prediction out of the visible band and out of reach.
+      const r = this.priceRange();
+      const target = Math.max(r.lo, Math.min(r.hi, this.yToPrice(p.y)));
 
       if (drag.mode === 'move') {
         const dIndex = Math.round((p.x - drag.startX) / step);
-        pred.index = Math.max(0, Math.min(this.candles.length - 1, drag.startIndex + dIndex));
+        // Keep every bar of the pattern inside the loaded series.
+        const span = Math.max(1, (pred.templateBars && pred.templateBars.length) || 1);
+        const maxIndex = Math.max(0, this.candles.length - span);
+        pred.index = Math.max(0, Math.min(maxIndex, drag.startIndex + dIndex));
         // Down on screen = lower price: the sign must follow the cursor.
         pred.price = drag.startPrice + (target - this.yToPrice(drag.startY));
         this._afterDrag(pred);

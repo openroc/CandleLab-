@@ -11,22 +11,28 @@
  * the UI can be honest about what the user is looking at.
  */
 
+/**
+ * Upstream hosts in priority order. The public mirror comes first because
+ * `api.binance.com` is unreachable from many networks: probing it first
+ * costs a full timeout before the mirror is even tried.
+ */
 const UPSTREAMS = [
   'https://data-api.binance.vision',
   'https://api.binance.com',
+  'https://api-gcp.binance.com',
 ];
+
+/** Timeouts: the symbol catalogue is huge, so it gets a tighter budget. */
+const TIMEOUT = {
+  default: 9000,
+  probe: 4000,
+};
 
 const INTERVALS = new Set([
   '1m', '3m', '5m', '15m', '30m',
   '1h', '2h', '4h', '6h', '8h', '12h',
   '1d', '3d', '1w',
 ]);
-
-const BASE_URLS = [
-  'https://api.binance.com',
-  'https://data-api.binance.vision',
-  'https://api-gcp.binance.com',
-];
 
 const DEFAULT_SYMBOLS = [
   { symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT' },
@@ -64,7 +70,7 @@ function cacheSet(key, value) {
 }
 
 /** Fetch JSON with a timeout; returns null on any failure (no throw). */
-async function fetchJson(url, timeoutMs = 9000) {
+async function fetchJson(url, timeoutMs = TIMEOUT.default) {
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), timeoutMs);
   try {
@@ -118,8 +124,8 @@ async function listSymbols() {
   if (hit) return hit;
 
   const p = (async () => {
-    for (const base of BASE_URLS) {
-      const data = await fetchJson(`${base}/api/v3/exchangeInfo?permissions=SPOT`);
+    for (const base of UPSTREAMS) {
+      const data = await fetchJson(`${base}/api/v3/exchangeInfo?permissions=SPOT`, TIMEOUT.probe);
       if (data && Array.isArray(data.symbols)) {
         const out = [];
         for (const s of data.symbols) {
@@ -168,7 +174,10 @@ function hashString(str) {
 function syntheticCandles(symbol, interval, limit) {
   const rnd = mulberry32(hashString(`${symbol}|${interval}`));
   const stepMs = intervalToMs(interval);
-  const now = Date.now();
+  // Align to the interval bucket, exactly like Binance does: a candle's
+  // timestamp is the start of its bucket, and the series must not shift on
+  // every request (otherwise the time axis jitters on each refresh).
+  const end = Math.floor(Date.now() / stepMs) * stepMs;
   const out = [];
   let price = 100 + rnd() * 900;
   const drift = (rnd() - 0.45) * 0.004;
@@ -185,7 +194,7 @@ function syntheticCandles(symbol, interval, limit) {
     const low = Math.min(open, close) - range * rnd();
     const volume = 1000 + rnd() * 9000 + Math.abs(trend) * 400000;
     out.push({
-      t: now - i * stepMs,
+      t: end - (i - 1) * stepMs,
       o: +open.toFixed(4),
       h: +high.toFixed(4),
       l: +low.toFixed(4),
@@ -195,6 +204,28 @@ function syntheticCandles(symbol, interval, limit) {
     price = close;
   }
   return out;
+}
+
+/**
+ * Synthetic 24h ticker.
+ *
+ * The live endpoint reports a rolling 24h change, so the offline fallback
+ * must measure the very same window: the last 24 hourly bars, from the open
+ * of the oldest one to the close of the newest.
+ */
+function syntheticTicker(symbol) {
+  const candles = syntheticCandles(symbol, '1h', 48);
+  const window24 = candles.slice(-24);
+  const last = window24[window24.length - 1].c;
+  const first = window24[0].o;
+  return {
+    last,
+    changePct: +(((last - first) / first) * 100).toFixed(2),
+    high: Math.max(...window24.map((c) => c.h)),
+    low: Math.min(...window24.map((c) => c.l)),
+    quoteVolume: 0,
+    baseVolume: window24.reduce((a, c) => a + c.v, 0),
+  };
 }
 
 function intervalToMs(interval) {
@@ -282,20 +313,12 @@ async function getTicker(symbol) {
         },
       });
     }
-    const candles = syntheticCandles(sym, '1h', 48);
-    const last = candles[candles.length - 1].c;
-    const first = candles[0].o;
+    // The ticker contract is a 24h change, so the synthetic fallback must
+    // measure the same window instead of the full 48h series.
     return cacheSet(key, {
       symbol: sym,
       source: 'synthetic',
-      ticker: {
-        last,
-        changePct: +(((last - first) / first) * 100).toFixed(2),
-        high: Math.max(...candles.map((c) => c.h)),
-        low: Math.min(...candles.map((c) => c.l)),
-        quoteVolume: 0,
-        baseVolume: candles.reduce((a, c) => a + c.v, 0),
-      },
+      ticker: syntheticTicker(sym),
     });
   })();
 
@@ -309,6 +332,8 @@ module.exports = {
   listSymbols,
   normalizeSymbol,
   intervalToMs,
+  syntheticCandles,
+  syntheticTicker,
   INTERVALS: Array.from(INTERVALS),
   INTERVAL_SET: INTERVALS,
   DEFAULT_SYMBOLS,

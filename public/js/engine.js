@@ -318,8 +318,6 @@
     return found.filter(Boolean);
   }
 
-  function index_ok(i) { return Number.isFinite(i); }
-
   /* ================================================================== */
   /* 4. Probability engine                                               */
   /* ================================================================== */
@@ -446,8 +444,10 @@
       };
     });
 
-    const avg = list.length ? total / list.length : 0;
-    const consensus = clamp(avg / 1.2, -1, 1);
+    // The score sums the individual contributions and clamps the sum, so a
+    // single prediction can never dominate. (An earlier `consensus` average
+    // was computed here but never fed into the score — it was dead weight
+    // and has been removed rather than silently changing the model.)
     const bounded = clamp(total, -2.2, 2.2);
     const score = Math.tanh(0.55 * state.base + 0.62 * bounded);
 
@@ -469,7 +469,6 @@
     return {
       up, down, flat,
       score,
-      consensus,
       state: {
         slope: state.slope,
         rsi14: state.rsi14,
@@ -482,6 +481,50 @@
     };
   }
 
+  /* ================================================================== */
+  /* 5. Shared payload helpers                                           */
+  /* ================================================================== */
+
+  /**
+   * Normalized (0..1) bars with the user's scale settings applied.
+   *
+   * Lives in the shared engine (not in the browser glue) so the panel and
+   * the server-side cross-check can never disagree about what a prediction
+   * looks like.
+   */
+  function effectiveBars(pred) {
+    if (!pred || !Array.isArray(pred.templateBars)) return [];
+    const bodyScale = pred.bodyScale == null ? 1 : pred.bodyScale;
+    const wickScale = pred.wickScale == null ? 1 : pred.wickScale;
+    return pred.templateBars.map((b) => {
+      const mid = (b.bodyTop + b.bodyBottom) / 2;
+      const half = Math.abs(b.bodyBottom - b.bodyTop) / 2 * bodyScale;
+      const bodyTop = mid + half;
+      const bodyBottom = mid - half;
+      const upper = Math.max(0, b.bodyTop - b.wickTop) * wickScale;
+      const lower = Math.max(0, b.wickBottom - b.bodyBottom) * wickScale;
+      return { bodyTop, bodyBottom, wickTop: bodyTop - upper, wickBottom: bodyBottom + lower };
+    });
+  }
+
+  /**
+   * Build the payload consumed by computeProbabilities().
+   *
+   * `priceOf` resolves the price a prediction is anchored at. The browser
+   * passes the *drawn* price (the body midpoint of the first bar), so the
+   * probability panel and the "server check" button evaluate exactly the
+   * same numbers instead of two different interpretations of one prediction.
+   */
+  function buildPayload(predictions, priceOf) {
+    return (predictions || []).filter(Boolean).map((pred) => ({
+      id: pred.id,
+      patternId: pred.patternId,
+      direction: pred.direction,
+      price: priceOf ? priceOf(pred) : Number(pred.price),
+      bars: effectiveBars(pred),
+    }));
+  }
+
   return {
     PATTERNS,
     PATTERN_BY_ID,
@@ -489,5 +532,7 @@
     computeProbabilities,
     computeState,
     scorePrediction,
+    effectiveBars,
+    buildPayload,
   };
 });
